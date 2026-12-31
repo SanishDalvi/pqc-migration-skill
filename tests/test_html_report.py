@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -90,7 +91,7 @@ class TestHtmlReport(unittest.TestCase):
         self.assertIn('<html lang="en">', out)
         self.assertIn("</html>", out)
         self.assertIn(
-            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\';">',
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\';">',
             out,
         )
         self.assertNotIn("<script", out.lower())
@@ -134,23 +135,136 @@ class TestHtmlReport(unittest.TestCase):
         self.assertIn("legacy/*.py", out)
         self.assertIn("reason with &quot;quotes&quot; &amp; &lt;tag&gt;", out)
         self.assertIn("Skipped long lines (&gt; 2000 chars)", out)
+        self.assertIn("1 hit(s), 1 file(s)", out)
         self.assertIn("big/&lt;line&gt;.js", out)
         self.assertIn("Not checked (skipped inputs)", out)
         self.assertIn("symlink", out)
         self.assertIn("oversized", out)
 
+    def test_bucket_sort_order_and_skipped_backup_upload_copy(self):
+        findings = [
+            {
+                "rule": "rsa-keygen",
+                "category": "key-generation",
+                "severity": "MEDIUM",
+                "confidence": "high",
+                "path_type": "src",
+                "file": "z.py",
+                "line": 20,
+                "lines": [20],
+                "count": 1,
+                "snippet": "rsa.generate_private_key()",
+                "note": "medium src",
+            },
+            {
+                "rule": "rsa-keygen",
+                "category": "key-generation",
+                "severity": "MEDIUM",
+                "confidence": "high",
+                "path_type": "infra",
+                "file": "a.tf",
+                "line": 5,
+                "lines": [5],
+                "count": 1,
+                "snippet": "rsa key",
+                "note": "medium infra (higher risk score)",
+            },
+            {
+                "rule": "old-runtime",
+                "category": "key-exchange",
+                "severity": "LOW",
+                "confidence": "medium",
+                "path_type": "infra",
+                "file": "Dockerfile",
+                "line": 1,
+                "lines": [1],
+                "count": 1,
+                "snippet": "FROM node:18",
+                "note": "low infra",
+            },
+            {
+                "rule": "backup-upload",
+                "category": "backup",
+                "severity": "INFO",
+                "confidence": "medium",
+                "path_type": "src",
+                "file": "backup.sh",
+                "line": 1,
+                "lines": [1],
+                "count": 1,
+                "snippet": "pg_dump db",
+                "note": "backup lead",
+            },
+        ]
+        out = html_report.render_html(findings, files_scanned=4, repo_name="sort-test")
+        self.assertIn("backup-upload", out)
+        self.assertIn("Skill version: <code>unknown</code>", out)
+        m = re.search(r'<section class="panel" id="bucket-plan-later">(.*?)</section>', out, re.DOTALL)
+        self.assertIsNotNone(m)
+        plan_section = m.group(1)
+        idx_infra = plan_section.find("a.tf:5")
+        idx_src = plan_section.find("z.py:20")
+        idx_low = plan_section.find("Dockerfile:1")
+        self.assertGreater(idx_infra, -1)
+        self.assertLess(idx_infra, idx_src)
+        self.assertLess(idx_src, idx_low)
+
+    def test_non_int_count_and_line_and_unknown_severity_safe(self):
+        findings = [
+            {
+                "rule": "custom-rule",
+                "category": "custom",
+                "severity": "CUSTOM",
+                "confidence": "high",
+                "path_type": "src",
+                "file": "a.py",
+                "line": "not-a-line",
+                "lines": ["not-a-line"],
+                "count": "many",
+                "snippet": "foo()",
+                "note": "edge case",
+            },
+            {
+                "rule": "custom-rule-2",
+                "category": "custom",
+                "severity": "CUSTOM",
+                "confidence": "high",
+                "path_type": "src",
+                "file": "b.py",
+                "line": 2,
+                "lines": [2],
+                "count": True,
+                "snippet": "bar()",
+                "note": "bool count",
+            },
+        ]
+        out = html_report.render_html(findings, files_scanned=2, repo_name="edge-test")
+        self.assertIn("CUSTOM: 2", out)
+        self.assertIn("a.py:not-a-line", out)
+        self.assertNotIn("(xmany)", out)
+        self.assertNotIn("(xTrue)", out)
+
+    def test_long_line_skips_dedup_and_truncation_over_20(self):
+        skips = [f"file_{i:02d}.js" for i in range(25)] + ["file_00.js", "file_01.js"]
+        out = html_report.render_html([], files_scanned=25, repo_name="long-test", long_line_skips=skips)
+        self.assertIn("27 hit(s), 25 file(s)", out)
+        self.assertIn("file_00.js", out)
+        self.assertIn("file_19.js", out)
+        self.assertNotIn("file_20.js", out)
+        self.assertIn("... and 5 more file(s)", out)
+
     def test_xss_payloads_escaped_in_all_dynamic_fields(self):
-        payload = '<script>alert(1)</script>" onmouseover="alert(2)\' onerror=\'alert(3)'
+        payload = '</title><script>alert(1)</script>" onmouseover="alert(2)\' onerror=\'alert(3)'
         bad_finding = {
             "rule": f"rule-{payload}",
             "category": f"cat-{payload}",
-            "severity": "HIGH",
-            "confidence": "high",
-            "path_type": "src",
-            "config_source": "hardcoded",
+            "severity": f"SEV-{payload}",
+            "confidence": f"conf-{payload}",
+            "path_type": f"pt-{payload}",
+            "config_source": f"cs-{payload}",
             "file": f"dir/{payload}.py",
             "line": 1,
-            "lines": [1],
+            "lines": [f"1-{payload}"],
             "count": 1,
             "snippet": f"x = {payload}",
             "note": f"note {payload}",
@@ -158,7 +272,7 @@ class TestHtmlReport(unittest.TestCase):
         out = html_report.render_html(
             [bad_finding],
             files_scanned=1,
-            repo_name=f"repo-{payload}",
+            repo_root=os.path.join(os.path.abspath(os.sep), f"repo-{payload}"),
             skill_version=f"v-{payload}",
             pqcignore_hits=[("a.py", f"pat-{payload}", f"why-{payload}")],
             is_repo_local=True,
@@ -167,12 +281,19 @@ class TestHtmlReport(unittest.TestCase):
         )
         self.assertNotIn("<script>", out)
         self.assertNotIn("</script>", out)
+        self.assertNotIn("</title><script>", out)
+        self.assertEqual(out.count("</title>"), 1)
         self.assertNotIn('onmouseover="alert', out)
         self.assertNotIn("onerror='alert", out)
         self.assertIsNone(re.search(r"<[^>]*\s+on[a-z]+\s*=", out, re.IGNORECASE))
-        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", out)
+        self.assertIn("&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;", out)
         self.assertIn("&quot; onmouseover=&quot;alert(2)", out)
         self.assertIn("&#x27; onerror=&#x27;alert(3)", out)
+        self.assertIn("conf-&lt;/title&gt;", out)
+        self.assertIn("pt-&lt;/title&gt;", out)
+        self.assertIn("cs-&lt;/title&gt;", out)
+        self.assertIn("1-&lt;/title&gt;", out)
+        self.assertIn("SEV-&lt;/title&gt;", out)
 
 
 class TestHtmlReportCLI(unittest.TestCase):
@@ -236,6 +357,49 @@ class TestHtmlReportCLI(unittest.TestCase):
             with open(sarif_path, encoding="utf-8") as fh:
                 sarif = json.load(fh)
             self.assertEqual(sarif["version"], "2.1.0")
+
+    def test_html_out_directory_target_exits_2(self):
+        with tempfile.TemporaryDirectory() as d:
+            repo_dir = os.path.join(d, "repo")
+            out_dir = os.path.join(d, "existing_dir")
+            os.makedirs(repo_dir)
+            os.makedirs(out_dir)
+            with open(os.path.join(repo_dir, "a.conf"), "w", encoding="utf-8") as fh:
+                fh.write("ssl_protocols TLSv1.2;\n")
+            r = self._run(repo_dir, "--html-out", out_dir)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("failed to write", r.stderr)
+
+    def test_html_with_diff_scans_changed_files_only(self):
+        git = shutil.which("git")
+        if not git:
+            self.skipTest("git CLI not installed in this environment")
+        with tempfile.TemporaryDirectory() as d:
+            def _git(*args):
+                proc = subprocess.run(
+                    [git, "-C", d] + list(args),
+                    check=True, capture_output=True, text=True, timeout=15,
+                )
+                return proc.stdout
+
+            _git("init")
+            _git("config", "user.email", "test@example.com")
+            _git("config", "user.name", "Test User")
+            with open(os.path.join(d, "base.conf"), "w", encoding="utf-8") as fh:
+                fh.write("ssl_protocols TLSv1.2;\n")
+            _git("add", "base.conf")
+            _git("commit", "-m", "base")
+            _git("checkout", "-b", "feature")
+            with open(os.path.join(d, "added.js"), "w", encoding="utf-8") as fh:
+                fh.write("jwt.sign(p, k, { algorithm: 'RS256' });\n")
+            _git("add", "added.js")
+            _git("commit", "-m", "feature change")
+
+            r = self._run(d, "--html", "--diff", "HEAD~1")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(r.stdout.startswith("<!DOCTYPE html>\n"))
+            self.assertIn("added.js", r.stdout)
+            self.assertNotIn("base.conf", r.stdout)
 
 
 if __name__ == "__main__":
