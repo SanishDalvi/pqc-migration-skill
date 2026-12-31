@@ -11,7 +11,7 @@ from collections import defaultdict
 
 from graph import score_finding
 
-CSP_POLICY = "default-src 'none'; style-src 'unsafe-inline';"
+CSP_POLICY = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';"
 BUCKET_ORDER = ("DO NOW", "PLAN LATER", "KEEP FLEXIBLE", "SKIPPED")
 SEV_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2, "INFO": 3}
 
@@ -19,7 +19,7 @@ _BUCKET_META = {
     "DO NOW": ("do-now", "Confidentiality (HNDL) or immediate-mitigation findings (HIGH/MEDIUM)."),
     "PLAN LATER": ("plan-later", "Long-lived signatures, key generation, or config leads to plan on your roadmap."),
     "KEEP FLEXIBLE": ("keep-flexible", "Short-lived auth (e.g. JWT/JOSE); keep algorithms configurable."),
-    "SKIPPED": ("skipped", "Downweighted low-confidence, INFO, test/doc/vendored, or already-PQC items."),
+    "SKIPPED": ("skipped", "Downweighted low-confidence, INFO, test/doc/vendored, backup-upload (operational leads), or already-PQC items."),
 }
 
 _CSS = """
@@ -175,6 +175,15 @@ def _esc(value):
     return html.escape(str(value), quote=True)
 
 
+def _safe_int(value, default=0):
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _summarize_pqcignore(pqcignore_hits):
     grouped = defaultdict(list)
     for rel_posix, pat, reason in pqcignore_hits or []:
@@ -193,8 +202,8 @@ def _render_finding_row(finding, risk):
     rel_file = str(finding.get("file", "")).replace("\\", "/")
     lines = finding.get("lines") or [finding.get("line", 1)]
     loc = f"{rel_file}:{','.join(str(x) for x in lines)}"
-    count = finding.get("count", 1)
-    count_html = f' <span class="submeta">(x{_esc(count)})</span>' if count and count > 1 else ""
+    count = _safe_int(finding.get("count", 1), default=1)
+    count_html = f' <span class="submeta">(x{_esc(count)})</span>' if count > 1 else ""
     context = (
         f"{_esc(finding.get('confidence', 'medium'))} / "
         f"{_esc(finding.get('path_type', 'src'))} / "
@@ -243,7 +252,7 @@ def render_html(
     findings,
     files_scanned,
     repo_root="",
-    skill_version="1.1.0",
+    skill_version="unknown",
     repo_name=None,
     pqcignore_hits=None,
     is_repo_local=False,
@@ -262,7 +271,7 @@ def render_html(
     sev_counts = {s: 0 for s in ("HIGH", "MEDIUM", "LOW", "INFO")}
     buckets = {b: [] for b in BUCKET_ORDER}
     for finding in findings:
-        sev = finding.get("severity", "INFO")
+        sev = str(finding.get("severity", "INFO"))
         sev_counts[sev] = sev_counts.get(sev, 0) + 1
         risk = score_finding(finding)
         bucket = risk["bucket"] if risk["bucket"] in buckets else "PLAN LATER"
@@ -271,11 +280,11 @@ def render_html(
     for bucket in BUCKET_ORDER:
         buckets[bucket].sort(
             key=lambda pair: (
-                SEV_ORDER.get(pair[0].get("severity", "INFO"), 9),
-                -pair[1]["risk_score"],
+                SEV_ORDER.get(str(pair[0].get("severity", "INFO")), 9),
+                -_safe_int(pair[1].get("risk_score", 0), default=0),
                 str(pair[0].get("rule", "")),
                 str(pair[0].get("file", "")),
-                int(pair[0].get("line", 0) or 0),
+                _safe_int(pair[0].get("line", 0), default=0),
             )
         )
 
@@ -292,9 +301,11 @@ def render_html(
             "</div>"
         )
 
+    sev_order_keys = ["HIGH", "MEDIUM", "LOW", "INFO"]
+    extra_sevs = sorted(s for s in sev_counts if s not in SEV_ORDER)
     sev_badges = [
-        f'<span class="badge sev-{_esc(s)}">{_esc(s)}: {_esc(sev_counts.get(s, 0))}</span>'
-        for s in ("HIGH", "MEDIUM", "LOW", "INFO")
+        f'<span class="badge sev-{_esc(s if s in SEV_ORDER else "INFO")}">{_esc(s)}: {_esc(sev_counts.get(s, 0))}</span>'
+        for s in sev_order_keys + extra_sevs
     ]
 
     extra_sections = []
@@ -322,7 +333,7 @@ def render_html(
         uniq = sorted(set(long_line_skips))
         sec = [
             '<section class="panel">',
-            f'<h2>Skipped long lines (&gt; {_esc(max_line_len)} chars) <span class="count-pill">{len(long_line_skips)}</span></h2>',
+            f'<h2>Skipped long lines (&gt; {_esc(max_line_len)} chars) <span class="count-pill">{len(long_line_skips)} hit(s), {len(uniq)} file(s)</span></h2>',
             '<ul class="plain">',
         ]
         for path in uniq[:20]:
